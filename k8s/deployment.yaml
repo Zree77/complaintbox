@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: complaintbox
+  namespace: complaintbox
+  labels:
+    app: complaintbox
+spec:
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: complaintbox
+
+  template:
+    metadata:
+      labels:
+        app: complaintbox
+
+    spec:
+      containers:
+
+        # Django Application
+        - name: complaintbox
+          image: 658469473117.dkr.ecr.ap-south-1.amazonaws.com/complaintbox:build-1
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+
+          command:
+            - /bin/sh
+            - -c
+
+          args:
+            - |
+              echo "Waiting for MySQL..."
+              python -c "
+              import socket
+              import time
+              while True:
+                  try:
+                      s = socket.create_connection(('127.0.0.1', 3306), timeout=2)
+                      s.close()
+                      break
+                  except OSError:
+                      time.sleep(3)
+              "
+              echo "MySQL is available."
+              echo "Running Django database migrations..."
+              python manage.py migrate --noinput
+
+              echo "Starting Django application..."
+              exec gunicorn complaint_box.wsgi:application --bind 0.0.0.0:8000
+
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+
+          readinessProbe:
+            tcpSocket:
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+
+          livenessProbe:
+            tcpSocket:
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+
+        # MySQL Database
+        - name: mysql
+          image: mysql:8.0
+          imagePullPolicy: IfNotPresent
+
+          env:
+            - name: MYSQL_DATABASE
+              value: complaintbox
+
+            - name: MYSQL_ALLOW_EMPTY_PASSWORD
+              value: "yes"
+
+          ports:
+            - name: mysql
+              containerPort: 3306
+              protocol: TCP
+
+          volumeMounts:
+            - name: mysql-storage
+              mountPath: /var/lib/mysql
+
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+
+      volumes:
+        - name: mysql-storage
+          persistentVolumeClaim:
+            claimName: complaintbox-mysql-pvc

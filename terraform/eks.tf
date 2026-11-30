@@ -52,3 +52,13 @@ resource "aws_eks_node_group" "complaintbox" {
     aws_eks_cluster.complaintbox
   ]
 }
+
+# AWS EBS CSI Driver
+resource "aws_eks_addon" "ebs_csi_driver" {
+  cluster_name = aws_eks_cluster.complaintbox.name
+  addon_name   = "aws-ebs-csi-driver"
+
+  depends_on = [
+    aws_eks_node_group.complaintbox
+  ]
+}
