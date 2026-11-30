@@ -11,4 +11,8 @@ terraform {
 
 provider "aws" {
   region = var.aws_region
+
+  assume_role {
+    role_arn = "arn:aws:iam::658469473117:role/ComplaintBox-Terraform-Role"
+  }
 }
