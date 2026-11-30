@@ -4,6 +4,9 @@ resource "aws_eks_cluster" "complaintbox" {
   role_arn = var.cluster_role_arn
   version  = var.kubernetes_version
 
+  access_config {
+    authentication_mode = "API_AND_CONFIG_MAP"
+  }
   vpc_config {
     subnet_ids = aws_subnet.public[*].id
 
@@ -61,4 +64,20 @@ resource "aws_eks_addon" "ebs_csi_driver" {
   depends_on = [
     aws_eks_node_group.complaintbox
   ]
+}
+
+resource "aws_eks_access_entry" "jenkins" {
+  cluster_name  = aws_eks_cluster.complaintbox.name
+  principal_arn = "arn:aws:iam::658469473117:role/JenkinsEC2Role"
+  type          = "STANDARD"
+}
+
+resource "aws_eks_access_policy_association" "jenkins_admin" {
+  cluster_name  = aws_eks_cluster.complaintbox.name
+  principal_arn = aws_eks_access_entry.jenkins.principal_arn
+  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+
+  access_scope {
+    type = "cluster"
+  }
 }
