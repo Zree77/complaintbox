@@ -8,20 +8,6 @@ pipeline {
         timeout(time: 90, unit: 'MINUTES')
     }
 
-    parameters {
-        booleanParam(
-            name: 'PROVISION_INFRA',
-            defaultValue: false,
-            description: 'Provision or update the ComplaintBox EKS infrastructure using Terraform'
-        )
-
-        string(
-            name: 'K8S_API_ALLOWED_CIDRS',
-            defaultValue: '103.66.76.71/32,13.235.48.254/32',
-            description: 'Comma-separated IP CIDRs allowed to access the EKS API'
-        )
-    }
-
     environment {
         AWS_REGION       = 'ap-south-1'
         AWS_ACCOUNT_ID   = '658469473117'
@@ -29,8 +15,6 @@ pipeline {
         ECR_REGISTRY     = '658469473117.dkr.ecr.ap-south-1.amazonaws.com'
         IMAGE_NAME       = '658469473117.dkr.ecr.ap-south-1.amazonaws.com/complaintbox'
         EKS_CLUSTER      = 'complaintbox-eks'
-        TERRAFORM_ROLE   = 'arn:aws:iam::658469473117:role/ComplaintBox-Terraform-Role'
-        TERRAFORM_STATE  = '/var/lib/jenkins/terraform/complaintbox'
     }
 
     stages {
@@ -113,95 +97,6 @@ pipeline {
             }
         }
 
-        stage('Terraform Provisioning') {
-            when {
-                expression {
-                    return params.PROVISION_INFRA
-                }
-            }
-
-            steps {
-                input message: 'Proceed with Terraform provisioning of ComplaintBox AWS infrastructure?', ok: 'Apply Infrastructure'
-
-                script {
-                    def credentials = sh(
-                        script: """
-                            aws sts assume-role \
-                            --role-arn ${TERRAFORM_ROLE} \
-                            --role-session-name ComplaintBoxTerraform \
-                            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
-                            --output text
-                        """,
-                        returnStdout: true
-                    ).trim().split()
-
-                    def cidrJson = '["' + params.K8S_API_ALLOWED_CIDRS.replace(',', '","') + '"]'
-
-                    withEnv([
-                        "AWS_ACCESS_KEY_ID=${credentials[0]}",
-                        "AWS_SECRET_ACCESS_KEY=${credentials[1]}",
-                        "AWS_SESSION_TOKEN=${credentials[2]}",
-                        "TF_VAR_cluster_endpoint_public_access_cidrs=${cidrJson}"
-                    ]) {
-                        sh '''
-                            set +x
-
-                            mkdir -p "$TERRAFORM_STATE"
-
-                            docker run --rm \
-                            -e AWS_ACCESS_KEY_ID \
-                            -e AWS_SECRET_ACCESS_KEY \
-                            -e AWS_SESSION_TOKEN \
-                            -e AWS_REGION \
-                            -e TF_VAR_cluster_endpoint_public_access_cidrs \
-                            -v "$WORKSPACE/terraform:/work" \
-                            -v "$TERRAFORM_STATE:/state" \
-                            -w /work \
-                            hashicorp/terraform:1.17.2 \
-                            init \
-                            -backend-config="path=/state/terraform.tfstate"
-
-                            docker run --rm \
-                            -e AWS_ACCESS_KEY_ID \
-                            -e AWS_SECRET_ACCESS_KEY \
-                            -e AWS_SESSION_TOKEN \
-                            -e AWS_REGION \
-                            -e TF_VAR_cluster_endpoint_public_access_cidrs \
-                            -v "$WORKSPACE/terraform:/work" \
-                            -v "$TERRAFORM_STATE:/state" \
-                            -w /work \
-                            hashicorp/terraform:1.17.2 \
-                            validate
-
-                            docker run --rm \
-                            -e AWS_ACCESS_KEY_ID \
-                            -e AWS_SECRET_ACCESS_KEY \
-                            -e AWS_SESSION_TOKEN \
-                            -e AWS_REGION \
-                            -e TF_VAR_cluster_endpoint_public_access_cidrs \
-                            -v "$WORKSPACE/terraform:/work" \
-                            -v "$TERRAFORM_STATE:/state" \
-                            -w /work \
-                            hashicorp/terraform:1.17.2 \
-                            plan -out=/state/complaintbox.tfplan
-
-                            docker run --rm \
-                            -e AWS_ACCESS_KEY_ID \
-                            -e AWS_SECRET_ACCESS_KEY \
-                            -e AWS_SESSION_TOKEN \
-                            -e AWS_REGION \
-                            -e TF_VAR_cluster_endpoint_public_access_cidrs \
-                            -v "$WORKSPACE/terraform:/work" \
-                            -v "$TERRAFORM_STATE:/state" \
-                            -w /work \
-                            hashicorp/terraform:1.17.2 \
-                            apply -auto-approve /state/complaintbox.tfplan
-                        '''
-                    }
-                }
-            }
-        }
-
         stage('Configure EKS Access') {
             steps {
                 sh '''
@@ -221,7 +116,7 @@ pipeline {
                     --dry-run=client -o yaml | kubectl apply -f -
 
                     kubectl apply --server-side --force-conflicts -n argocd \
-                     -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+                    -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
 
                     kubectl rollout status deployment/argocd-server \
                     -n argocd --timeout=600s
@@ -313,6 +208,12 @@ EOF
                         sleep 2
                     done
 
+                    if ! bash -c '</dev/tcp/127.0.0.1/8000' 2>/dev/null; then
+                        echo "Application port-forward failed."
+                        cat /tmp/complaintbox-port-forward.log
+                        exit 1
+                    fi
+
                     mkdir -p zap-reports
 
                     docker run --rm \
@@ -321,6 +222,7 @@ EOF
                     ghcr.io/zaproxy/zaproxy:stable \
                     zap-baseline.py \
                     -t http://127.0.0.1:8000 \
+                    -I \
                     -r zap-report.html \
                     -J zap-report.json \
                     -w zap-report.md
