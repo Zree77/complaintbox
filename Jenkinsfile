@@ -135,12 +135,7 @@ pipeline {
                         returnStdout: true
                     ).trim().split()
 
-                    def cidrs = params.K8S_API_ALLOWED_CIDRS
-                        .split(',')
-                        .collect { it.trim() }
-                        .findAll { it }
-
-                    def cidrJson = groovy.json.JsonOutput.toJson(cidrs)
+                    def cidrJson = '["' + params.K8S_API_ALLOWED_CIDRS.replace(',', '","') + '"]'
 
                     withEnv([
                         "AWS_ACCESS_KEY_ID=${credentials[0]}",
