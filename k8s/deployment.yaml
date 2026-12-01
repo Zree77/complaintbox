@@ -25,7 +25,7 @@ spec:
 
         # Django Application
         - name: complaintbox
-          image: 658469473117.dkr.ecr.ap-south-1.amazonaws.com/complaintbox:build-9
+          image: 658469473117.dkr.ecr.ap-south-1.amazonaws.com/complaintbox:build-10
           imagePullPolicy: Always
 
           ports:
