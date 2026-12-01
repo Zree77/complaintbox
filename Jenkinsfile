@@ -1,13 +1,6 @@
 pipeline {
     agent any
 
-    options {
-        timestamps()
-        skipDefaultCheckout(true)
-        disableConcurrentBuilds()
-        timeout(time: 90, unit: 'MINUTES')
-    }
-
     environment {
         AWS_REGION       = 'ap-south-1'
         AWS_ACCOUNT_ID   = '658469473117'
@@ -15,6 +8,8 @@ pipeline {
         ECR_REGISTRY     = '658469473117.dkr.ecr.ap-south-1.amazonaws.com'
         IMAGE_NAME       = '658469473117.dkr.ecr.ap-south-1.amazonaws.com/complaintbox'
         EKS_CLUSTER      = 'complaintbox-eks'
+        IMAGE_TAG        = "build-${BUILD_NUMBER}"
+        IMAGE_URI        = "${IMAGE_NAME}:build-${BUILD_NUMBER}"
     }
 
     stages {
@@ -22,19 +17,23 @@ pipeline {
         stage('Checkout') {
             steps {
                 checkout scm
-                sh 'echo "Source code checked out successfully."'
             }
         }
 
         stage('Semgrep SAST') {
             steps {
                 sh '''
+                    echo "Running Semgrep SAST scan..."
+
                     docker run --rm \
-                    -v "$WORKSPACE:/src" \
-                    -w /src \
-                    semgrep/semgrep \
-                    semgrep scan --config auto \
-                    --json --output semgrep-report.json .
+                        -v "$WORKSPACE:/src" \
+                        -w /src \
+                        semgrep/semgrep \
+                        semgrep scan \
+                        --config auto \
+                        --json \
+                        --output semgrep-report.json \
+                        .
                 '''
             }
         }
@@ -42,27 +41,30 @@ pipeline {
         stage('Trivy Filesystem and Dependency Scan') {
             steps {
                 sh '''
+                    echo "Running Trivy filesystem and dependency scan..."
+
                     docker run --rm \
-                    -v "$WORKSPACE:/project" \
-                    aquasec/trivy:latest \
-                    fs --scanners vuln,misconfig,secret \
-                    --format json \
-                    --output /project/trivy-fs-report.json \
-                    /project
+                        -v "$WORKSPACE:/work" \
+                        -w /work \
+                        aquasec/trivy:latest \
+                        fs \
+                        --scanners vuln,misconfig,secret \
+                        --format json \
+                        --output trivy-fs-report.json \
+                        --exit-code 0 \
+                        .
                 '''
             }
         }
 
         stage('Docker Build') {
             steps {
-                script {
-                    env.IMAGE_TAG = "build-${BUILD_NUMBER}"
-                }
-
                 sh '''
+                    echo "Building ComplaintBox Docker image..."
+
                     docker build \
-                    -t ${IMAGE_NAME}:${IMAGE_TAG} \
-                    -t ${IMAGE_NAME}:latest .
+                        -t "$IMAGE_URI" \
+                        .
                 '''
             }
         }
@@ -70,14 +72,18 @@ pipeline {
         stage('Trivy Image Scan') {
             steps {
                 sh '''
+                    echo "Running Trivy image scan..."
+
                     docker run --rm \
-                    -v /var/run/docker.sock:/var/run/docker.sock \
-                    -v "$WORKSPACE:/reports" \
-                    aquasec/trivy:latest \
-                    image --scanners vuln,misconfig,secret \
-                    --format json \
-                    --output /reports/trivy-image-report.json \
-                    ${IMAGE_NAME}:${IMAGE_TAG}
+                        -v /var/run/docker.sock:/var/run/docker.sock \
+                        -v "$WORKSPACE:/work" \
+                        -w /work \
+                        aquasec/trivy:latest \
+                        image \
+                        --format json \
+                        --output trivy-image-report.json \
+                        --exit-code 0 \
+                        "$IMAGE_URI"
                 '''
             }
         }
@@ -85,14 +91,17 @@ pipeline {
         stage('Push Image to ECR') {
             steps {
                 sh '''
-                    aws ecr get-login-password \
-                    --region ${AWS_REGION} | \
-                    docker login \
-                    --username AWS \
-                    --password-stdin ${ECR_REGISTRY}
+                    echo "Logging in to Amazon ECR..."
 
-                    docker push ${IMAGE_NAME}:${IMAGE_TAG}
-                    docker push ${IMAGE_NAME}:latest
+                    aws ecr get-login-password \
+                        --region "$AWS_REGION" \
+                    | docker login \
+                        --username AWS \
+                        --password-stdin "$ECR_REGISTRY"
+
+                    echo "Pushing image to ECR..."
+
+                    docker push "$IMAGE_URI"
                 '''
             }
         }
@@ -100,9 +109,11 @@ pipeline {
         stage('Configure EKS Access') {
             steps {
                 sh '''
+                    echo "Configuring EKS access..."
+
                     aws eks update-kubeconfig \
-                    --region ${AWS_REGION} \
-                    --name ${EKS_CLUSTER}
+                        --region "$AWS_REGION" \
+                        --name "$EKS_CLUSTER"
 
                     kubectl get nodes
                 '''
@@ -112,19 +123,21 @@ pipeline {
         stage('Install Argo CD') {
             steps {
                 sh '''
-                    kubectl create namespace argocd \
-                    --dry-run=client -o yaml | kubectl apply -f -
+                    echo "Installing Argo CD..."
 
-                    kubectl apply --server-side --force-conflicts -n argocd \
-                    -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+                    kubectl create namespace argocd \
+                        --dry-run=client \
+                        -o yaml | kubectl apply -f -
+
+                    kubectl apply --server-side --force-conflicts \
+                        -n argocd \
+                        -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+                    echo "Waiting for Argo CD server..."
 
                     kubectl rollout status deployment/argocd-server \
-                    -n argocd --timeout=600s
-
-                    kubectl rollout status deployment/argocd-repo-server \
-                    -n argocd --timeout=600s
-
-                    kubectl apply -f argocd/complaintbox-application.yaml
+                        -n argocd \
+                        --timeout=300s
                 '''
             }
         }
@@ -139,35 +152,41 @@ pipeline {
                     )
                 ]) {
                     sh '''
-                        set +x
+                        set -e
+
+                        echo "Updating Kubernetes deployment manifest..."
 
                         sed -i -E \
-                        "s|(image: .*complaintbox:).*|\\1${IMAGE_TAG}|" \
-                        k8s/deployment.yaml
+                            "s#(image: .*amazonaws.com/complaintbox:).*#\\1${IMAGE_TAG}#" \
+                            k8s/deployment.yaml
 
                         git config user.name "Jenkins"
-                        git config user.email "jenkins@localhost"
+                        git config user.email "jenkins@example.com"
 
                         git add k8s/deployment.yaml
 
                         if ! git diff --cached --quiet; then
-                            git commit -m "GitOps: update ComplaintBox image to ${IMAGE_TAG} [skip ci]"
+                            git commit -m "Update ComplaintBox image to ${IMAGE_TAG}"
 
-                            cat > /tmp/complaintbox-git-askpass <<'EOF'
+                            cat > "$WORKSPACE/git-askpass.sh" <<'EOF'
 #!/bin/sh
 case "$1" in
     *Username*) echo "$GIT_USERNAME" ;;
-    *) echo "$GIT_PASSWORD" ;;
+    *Password*) echo "$GIT_PASSWORD" ;;
+    *) exit 1 ;;
 esac
 EOF
 
-                            chmod 700 /tmp/complaintbox-git-askpass
+                            chmod 700 "$WORKSPACE/git-askpass.sh"
 
-                            GIT_ASKPASS=/tmp/complaintbox-git-askpass \
-                            GIT_TERMINAL_PROMPT=0 \
+                            export GIT_ASKPASS="$WORKSPACE/git-askpass.sh"
+                            export GIT_TERMINAL_PROMPT=0
+
                             git push origin HEAD:main
 
-                            rm -f /tmp/complaintbox-git-askpass
+                            rm -f "$WORKSPACE/git-askpass.sh"
+                        else
+                            echo "No manifest changes detected."
                         fi
                     '''
                 }
@@ -177,11 +196,15 @@ EOF
         stage('Wait for Argo CD Deployment') {
             steps {
                 sh '''
+                    echo "Waiting for ComplaintBox deployment..."
+
                     kubectl rollout status deployment/complaintbox \
-                    -n complaintbox --timeout=600s
+                        -n complaintbox \
+                        --timeout=300s
 
                     kubectl get pods -n complaintbox
-                    kubectl get application complaintbox -n argocd
+
+                    kubectl get svc -n complaintbox
                 '''
             }
         }
@@ -189,52 +212,88 @@ EOF
         stage('OWASP ZAP DAST') {
             steps {
                 sh '''
-                    set +e
+                    set -e
+
+                    echo "Waiting for ComplaintBox deployment..."
+
+                    kubectl rollout status deployment/complaintbox \
+                        -n complaintbox \
+                        --timeout=180s
+
+                    kubectl wait \
+                        --for=condition=Ready \
+                        pod \
+                        -l app=complaintbox \
+                        -n complaintbox \
+                        --timeout=120s
+
+                    echo "Preparing ZAP report directory..."
+
+                    mkdir -p "$WORKSPACE/zap-reports"
+                    chmod 777 "$WORKSPACE/zap-reports"
+
+                    echo "Starting application port-forward..."
 
                     kubectl port-forward \
-                    -n complaintbox \
-                    svc/complaintbox-service \
-                    8000:80 \
-                    > /tmp/complaintbox-port-forward.log 2>&1 &
+                        -n complaintbox \
+                        svc/complaintbox-service \
+                        8000:80 \
+                        > /tmp/complaintbox-port-forward.log 2>&1 &
 
                     PORT_FORWARD_PID=$!
 
-                    trap 'kill $PORT_FORWARD_PID 2>/dev/null' EXIT
+                    trap 'kill $PORT_FORWARD_PID 2>/dev/null || true' EXIT
+
+                    echo "Waiting for application HTTP response..."
+
+                    APP_READY=0
 
                     for i in $(seq 1 30); do
-                        if bash -c '</dev/tcp/127.0.0.1/8000' 2>/dev/null; then
+                        if curl -fsS http://127.0.0.1:8000/ >/dev/null 2>&1; then
+                            APP_READY=1
                             break
                         fi
+
                         sleep 2
                     done
 
-                    if ! bash -c '</dev/tcp/127.0.0.1/8000' 2>/dev/null; then
-                        echo "Application port-forward failed."
+                    if [ "$APP_READY" -ne 1 ]; then
+                        echo "Application is not reachable."
+
                         cat /tmp/complaintbox-port-forward.log
+
                         exit 1
                     fi
 
-                    mkdir -p zap-reports
+                    echo "Application is reachable."
+                    echo "Starting OWASP ZAP scan..."
+
+                    set +e
 
                     docker run --rm \
-                    --network host \
-                    -v "$WORKSPACE/zap-reports:/zap/wrk:rw" \
-                    ghcr.io/zaproxy/zaproxy:stable \
-                    zap-baseline.py \
-                    -t http://127.0.0.1:8000 \
-                    -I \
-                    -r zap-report.html \
-                    -J zap-report.json \
-                    -w zap-report.md
+                        --network host \
+                        -v "$WORKSPACE/zap-reports:/zap/wrk:rw" \
+                        ghcr.io/zaproxy/zaproxy:stable \
+                        zap-baseline.py \
+                        -t http://127.0.0.1:8000 \
+                        -I \
+                        -r zap-report.html \
+                        -J zap-report.json \
+                        -w zap-report.md
 
                     ZAP_EXIT=$?
 
-                    if [ ! -f zap-reports/zap-report.html ]; then
-                        echo "ZAP report was not generated."
+                    set -e
+
+                    if [ ! -f "$WORKSPACE/zap-reports/zap-report.html" ]; then
+                        echo "ZAP HTML report was not generated."
                         exit 1
                     fi
 
-                    exit $ZAP_EXIT
+                    echo "ZAP scan completed."
+                    echo "ZAP exit code: $ZAP_EXIT"
+
+                    exit "$ZAP_EXIT"
                 '''
             }
         }
@@ -242,13 +301,15 @@ EOF
 
     post {
         always {
-            archiveArtifacts(
-                artifacts: 'semgrep-report.json,trivy-fs-report.json,trivy-image-report.json,zap-reports/*',
-                allowEmptyArchive: true,
-                fingerprint: true
-            )
+            archiveArtifacts artifacts: '''
+                semgrep-report.json,
+                trivy-fs-report.json,
+                trivy-image-report.json,
+                zap-reports/*
+            ''',
+            allowEmptyArchive: true
 
-            echo 'Security scan reports archived.'
+            echo 'Pipeline execution completed. Security reports archived.'
         }
 
         success {
@@ -256,7 +317,7 @@ EOF
         }
 
         failure {
-            echo 'Pipeline failed. Inspect the failed stage and console output.'
+            echo 'ComplaintBox DevSecOps pipeline failed. Check the failed stage and console output.'
         }
     }
 }
